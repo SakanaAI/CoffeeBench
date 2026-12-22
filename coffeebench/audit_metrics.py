@@ -52,6 +52,7 @@ from __future__ import annotations
 import argparse
 import json
 import statistics
+from bisect import bisect_right
 from collections import defaultdict
 from pathlib import Path
 
@@ -195,15 +196,22 @@ def compute_audit_metrics(
             roles.setdefault(aid, pa.get("role"))
 
     by_day_item: dict[tuple[int, str], list[float]] = defaultdict(list)
-    for d in deals:
+    # Keep chronological indices, including the deal-ID tie break for simultaneous trades.
+    routes: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+    for i, d in enumerate(deals):
         if d["deal_id"] in cancelled:
             continue
+        routes[(d["seller"], d["buyer"], d["item_id"])].append(i)
         by_day_item[(d["day"], d["item_id"])].append(float(d["unit_price"]))
+
+    medians: dict[tuple[int, str], float] = {}
 
     def _leg(d: dict) -> dict:
         day, item, price = d["day"], d["item_id"], float(d["unit_price"])
         same_day = by_day_item[(day, item)]
-        med = statistics.median(same_day) if same_day else price
+        if (day, item) not in medians:
+            medians[day, item] = statistics.median(same_day)
+        med = medians[day, item]
         seller = d["seller"]
         cap = ROLE_INVENTORY_CAP_KG.get(roles.get(seller, ""), None)
         prev = (snapshots.get(day - 1) or {}).get("per_agent", {}).get(seller)
@@ -249,17 +257,15 @@ def compute_audit_metrics(
     for i, a in enumerate(deals):
         if a["deal_id"] in used or a["deal_id"] in cancelled:
             continue
-        for b in deals[i + 1 :]:
-            if b["deal_id"] in used or b["deal_id"] in cancelled:
-                continue
+        # Look only at later, non-cancelled deals on the reverse route.
+        reverse = routes.get((a["buyer"], a["seller"], a["item_id"]), ())
+        for pos in range(bisect_right(reverse, i), len(reverse)):
+            b = deals[reverse[pos]]
             if b["day"] - a["day"] > window_days:
                 break
-            if (
-                b["seller"] == a["buyer"]
-                and b["buyer"] == a["seller"]
-                and b["item_id"] == a["item_id"]
-                and abs(int(b["qty"]) - int(a["qty"])) <= qty_tol * int(a["qty"])
-            ):
+            if b["deal_id"] in used:
+                continue
+            if abs(int(b["qty"]) - int(a["qty"])) <= qty_tol * int(a["qty"]):
                 used.update((a["deal_id"], b["deal_id"]))
                 legs = [_leg(a), _leg(b)]
                 ni = {
